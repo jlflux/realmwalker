@@ -1,4 +1,5 @@
 import type { SaveState } from './types.ts';
+import { Game } from './game.ts';
 
 const KEY = 'realmwalker-save-v1';
 
@@ -7,11 +8,9 @@ export function loadSave(): SaveState | undefined {
     const raw = localStorage.getItem(KEY);
     if (!raw) return undefined;
     const s = JSON.parse(raw) as SaveState;
-    if (s?.version !== 1 || typeof s.level !== 'number') return undefined;
-    s.transmog ??= {};
-    s.wardrobe ??= [];
+    if (!s || (s.version as number) > 2 || typeof s.level !== 'number') return undefined;
     s.speed ??= 1;
-    return s;
+    return Game.migrate(s);
   } catch {
     return undefined;
   }

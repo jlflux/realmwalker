@@ -1,138 +1,91 @@
-import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Game } from '../sim/game.ts';
-import type { Item, Slot, StatKey } from '../sim/types.ts';
+import type { Item, Slot, StatKey, Visual } from '../sim/types.ts';
 import { BAG_SIZE, RARITY, SLOT_INFO, STAT_INFO, TIERS } from '../sim/data.ts';
 import { MAX_UPGRADE, parseVisualKey, upgradeCost, visualKey } from '../sim/items.ts';
-import { HeroModel } from '../render/heroModel.ts';
-import { icons } from '../render/icons.ts';
 import { esc, fmt, itemDetailHTML } from './itemText.ts';
 import { SVG } from './svg.ts';
+import { iconURL } from '../pixel/icons.ts';
+import { heroSpriteFor } from '../pixel/battleView.ts';
+import type { Dir, Pose } from '../pixel/humanoid.ts';
+import { SPRITE } from '../pixel/humanoid.ts';
 
 const LEFT: Slot[] = ['head', 'shoulders', 'back', 'chest', 'mainhand'];
 const RIGHT: Slot[] = ['hands', 'legs', 'feet', 'offhand'];
 
-/** Turntable view of the hero on a pedestal. */
-class Turntable {
-  renderer: THREE.WebGLRenderer;
-  scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(30, 1, 0.1, 50);
-  hero = new HeroModel();
-  private yaw = 0.35;
-  private vel = 0;
-  private drag: { x: number; t: number } | null = null;
-  private time = 0;
+/** Big pixel preview of the hero that slowly turns through its directions. */
+class PixelPreview {
+  private c: CanvasRenderingContext2D;
   private raf = 0;
+  private t = 0;
   private last = 0;
-
+  private dirIdx = 0;
+  private manual = 0;
+  appearance: Partial<Record<Slot, Visual>> = {};
   constructor(private canvas: HTMLCanvasElement) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.7;
-
-    const key = new THREE.SpotLight(0xfff1d8, 30, 12, 0.5, 0.6);
-    key.position.set(2.2, 4.5, 3.5);
-    key.target.position.set(0, 0.6, 0);
-    key.castShadow = true;
-    key.shadow.mapSize.set(1024, 1024);
-    key.shadow.bias = -0.0005;
-    const rim = new THREE.DirectionalLight(0x9fc0ff, 2.2);
-    rim.position.set(-3, 2.5, -3);
-    const fill = new THREE.HemisphereLight(0xd8c8ff, 0x2a1a10, 0.8);
-    this.scene.add(key, key.target, rim, fill);
-
-    // pedestal
-    const stone = new THREE.MeshStandardMaterial({ color: 0x2a2433, roughness: 0.6, metalness: 0.2 });
-    const gold = new THREE.MeshStandardMaterial({ color: 0xf2c04f, metalness: 1, roughness: 0.25, emissive: 0x6a4200, emissiveIntensity: 0.4 });
-    const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.85, 0.22, 48), stone);
-    ped.position.y = -0.11;
-    ped.receiveShadow = true;
-    const rimRing = new THREE.Mesh(new THREE.TorusGeometry(0.76, 0.025, 8, 64), gold);
-    rimRing.rotation.x = Math.PI / 2;
-    const rune = new THREE.Mesh(
-      new THREE.RingGeometry(0.5, 0.56, 64),
-      new THREE.MeshBasicMaterial({ color: 0xf2c04f, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false }),
-    );
-    rune.rotation.x = -Math.PI / 2;
-    rune.position.y = 0.005;
-    this.scene.add(ped, rimRing, rune, this.hero.object);
-
-    this.camera.position.set(0, 1.05, 4.4);
-    this.camera.lookAt(0, 0.72, 0);
-
-    canvas.addEventListener('pointerdown', (e) => {
-      this.drag = { x: e.clientX, t: performance.now() };
-      canvas.setPointerCapture(e.pointerId);
-      canvas.style.cursor = 'grabbing';
+    this.c = canvas.getContext('2d')!;
+    canvas.addEventListener('pointerdown', () => {
+      this.dirIdx = (this.dirIdx + 1) % 4;
+      this.manual = 4;
     });
-    canvas.addEventListener('pointermove', (e) => {
-      if (!this.drag) return;
-      const dx = e.clientX - this.drag.x;
-      this.drag.x = e.clientX;
-      this.yaw += dx * 0.012;
-      this.vel = dx * 0.6;
-    });
-    const up = () => {
-      this.drag = null;
-      canvas.style.cursor = 'grab';
-    };
-    canvas.addEventListener('pointerup', up);
-    canvas.addEventListener('pointercancel', up);
   }
-
   start() {
     this.last = performance.now();
-    const loop = (t: number) => {
+    const loop = (now: number) => {
       this.raf = requestAnimationFrame(loop);
-      const dt = Math.min(0.05, (t - this.last) / 1000);
-      this.last = t;
-      this.frame(dt);
+      const dt = Math.min(0.05, (now - this.last) / 1000);
+      this.last = now;
+      this.t += dt;
+      this.manual -= dt;
+      if (this.manual < 0 && Math.floor(this.t / 2.2) !== Math.floor((this.t - dt) / 2.2)) this.dirIdx = (this.dirIdx + 1) % 4;
+      this.draw();
     };
     this.raf = requestAnimationFrame(loop);
   }
   stop() {
     cancelAnimationFrame(this.raf);
   }
-
-  private frame(dt: number) {
-    const c = this.canvas;
-    const w = c.clientWidth;
-    const h = c.clientHeight;
-    if (c.width !== Math.floor(w * this.renderer.getPixelRatio()) || c.height !== Math.floor(h * this.renderer.getPixelRatio())) {
-      this.renderer.setSize(w, h, false);
-      this.camera.aspect = w / Math.max(1, h);
-      // fit the hero vertically regardless of panel shape
-      const dist = this.camera.aspect < 0.7 ? 5.6 : 4.4;
-      this.camera.position.set(0, 1.05, dist);
-      this.camera.lookAt(0, 0.72, 0);
-      this.camera.updateProjectionMatrix();
+  private draw() {
+    const cv = this.canvas;
+    const dpr = Math.min(3, devicePixelRatio || 1);
+    const w = Math.round(cv.clientWidth * dpr);
+    const h = Math.round(cv.clientHeight * dpr);
+    if (cv.width !== w || cv.height !== h) {
+      cv.width = w;
+      cv.height = h;
     }
-    this.time += dt;
-    if (!this.drag) {
-      this.vel *= Math.pow(0.04, dt);
-      this.yaw += this.vel * dt * 0.02 + dt * 0.12;
-    }
-    this.hero.object.rotation.y = this.yaw;
-    this.hero.update(dt, this.time, false);
-    this.renderer.render(this.scene, this.camera);
-  }
-
-  dispose() {
-    this.stop();
-    this.hero.dispose();
-    this.renderer.dispose();
+    const c = this.c;
+    c.imageSmoothingEnabled = false;
+    c.clearRect(0, 0, w, h);
+    const scale = Math.max(2, Math.floor(Math.min(w / 40, h / 46)));
+    const dirs: [Dir, boolean][] = [
+      ['down', false],
+      ['side', false],
+      ['up', false],
+      ['side', true],
+    ];
+    const [dir, flip] = dirs[this.dirIdx];
+    const pose: Pose = Math.floor(this.t * 2) % 2 ? 'idle1' : 'idle0';
+    const spr = heroSpriteFor(this.appearance, dir, pose);
+    const x = Math.round(w / 2);
+    const y = Math.round(h * 0.86);
+    // pedestal
+    c.fillStyle = 'rgba(242,192,79,0.18)';
+    c.beginPath();
+    c.ellipse(x, y, 15 * scale, 4 * scale, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = 'rgba(0,0,0,0.35)';
+    c.fillRect(x - 7 * scale, y - scale, 14 * scale, 2 * scale);
+    c.save();
+    c.translate(x, y);
+    if (flip) c.scale(-1, 1);
+    c.drawImage(spr, (-SPRITE / 2) * scale, -44 * scale, SPRITE * scale, SPRITE * scale);
+    c.restore();
   }
 }
 
 export class DressingRoom {
   private bg?: HTMLDivElement;
-  private table?: Turntable;
+  private table?: PixelPreview;
   private tab: 'gear' | 'wardrobe' = 'gear';
   private selected: { kind: 'bag' | 'equipped'; id: string } | null = null;
   private wardrobeSlot: Slot = 'head';
@@ -161,7 +114,7 @@ export class DressingRoom {
         <div class="dress-body">
           <div class="paperdoll">
             <div class="slot-col" data-r="left"></div>
-            <div class="stage3d"><canvas></canvas><div class="preview-tag" data-r="tag"></div><div class="hint">Drag to rotate</div></div>
+            <div class="stage3d"><canvas></canvas><div class="preview-tag" data-r="tag"></div><div class="hint">Tap to turn</div></div>
             <div class="slot-col" data-r="right"></div>
           </div>
           <div class="side" data-r="side"></div>
@@ -180,14 +133,14 @@ export class DressingRoom {
         this.render();
       };
     });
-    this.table = new Turntable(bg.querySelector('canvas')!);
+    this.table = new PixelPreview(bg.querySelector('canvas')!);
     this.table.start();
     this.render();
   }
 
   hide() {
     if (!this.bg) return;
-    this.table?.dispose();
+    this.table?.stop();
     this.table = undefined;
     this.bg.remove();
     this.bg = undefined;
@@ -221,7 +174,7 @@ export class DressingRoom {
       const visual = tm && it ? parseVisualKey(tm) : it?.visual;
       const sel = this.tab === 'wardrobe' ? this.wardrobeSlot === slot : this.selected?.kind === 'equipped' && this.selected.id === it?.id;
       const inner = visual
-        ? `<img src="${icons.get(visual)}"/>${it?.upgrade ? `<span class="upg">+${it.upgrade}</span>` : ''}${tm ? '<span class="tm">✦</span>' : ''}`
+        ? `<img src="${iconURL(visual)}"/>${it?.upgrade ? `<span class="upg">+${it.upgrade}</span>` : ''}${tm ? '<span class="tm">✦</span>' : ''}`
         : `<span class="empty">${SLOT_INFO[slot].label}</span>`;
       return `<button class="slot ${it ? 'r' + it.rarity : ''} ${sel ? 'sel' : ''}" data-slot="${slot}" title="${it ? esc(it.name) : SLOT_INFO[slot].label}">${inner}</button>`;
     };
@@ -247,7 +200,7 @@ export class DressingRoom {
     if (!this.table) return;
     const sel = this.selectedItem();
     const preview = this.tab === 'gear' && sel && this.selected?.kind === 'bag' ? sel : undefined;
-    this.table.hero.setVisuals(this.game.appearance(preview));
+    this.table.appearance = this.game.appearance(preview);
     const tag = this.q('tag');
     tag.innerHTML = preview ? `Previewing <span class="c${preview.rarity}">${esc(preview.name)}</span>` : '';
   }
@@ -286,7 +239,7 @@ export class DressingRoom {
       .map((it) => {
         const up = g.powerDelta(it) > 0;
         const sel = this.selected?.kind === 'bag' && this.selected.id === it.id;
-        return `<button class="slot r${it.rarity} ${sel ? 'sel' : ''}" data-item="${it.id}" title="${esc(it.name)}"><img src="${icons.get(it.visual)}"/>${it.isNew ? '<span class="new"></span>' : ''}${up ? '<span class="arrow">▲</span>' : ''}${it.upgrade ? `<span class="upg">+${it.upgrade}</span>` : ''}</button>`;
+        return `<button class="slot r${it.rarity} ${sel ? 'sel' : ''}" data-item="${it.id}" title="${esc(it.name)}"><img src="${iconURL(it.visual)}"/>${it.isNew ? '<span class="new"></span>' : ''}${up ? '<span class="arrow">▲</span>' : ''}${it.upgrade ? `<span class="upg">+${it.upgrade}</span>` : ''}</button>`;
       })
       .join('');
     const ghosts = Array.from({ length: Math.max(0, Math.min(10, BAG_SIZE - inv.length)) }, () => `<div class="slot ghost"></div>`).join('');
@@ -333,7 +286,7 @@ export class DressingRoom {
         const k = visualKey(v);
         const on = current === k || (!current && eq && visualKey(eq.visual) === k);
         const label = `${TIERS[v.tier]} ${SLOT_INFO[slot].bases[v.style]} (${RARITY[v.rarity].name})`;
-        return `<button class="slot r${v.rarity} ${on ? 'sel' : ''}" data-look="${k}" title="${label}"><img src="${icons.get(v)}"/></button>`;
+        return `<button class="slot r${v.rarity} ${on ? 'sel' : ''}" data-look="${k}" title="${label}"><img src="${iconURL(v)}"/></button>`;
       })
       .join('');
     return `

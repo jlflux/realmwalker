@@ -1,66 +1,69 @@
 # Realmwalker
 
-A solo idle MMO in the browser: your hero fights on autopilot, you make the decisions. Every model, texture, icon and effect is generated in code. There are no image or 3D assets.
+A pixel-art idle RPG in the browser. A side-scrolling patrol fights on its own in the background. Meanwhile you explore a top-down world, follow the story, make choices and pick which fights to take. Every sprite, tile, building, icon and effect is generated in code. There are no image assets.
 
 ## Run it
 
 ```bash
 npm install
-npm run dev        # local dev server (also reachable from your phone on the same Wi-Fi)
+npm run dev        # local dev server (reachable from your phone on the same Wi-Fi)
 npm run build      # typecheck + production build to dist/
-npm run balance    # headless balance sim: `npm run balance -- 3` plays 3 hours
+npm run balance    # headless patrol balance sim: `npm run balance -- 3` plays 3 hours
+npm run story      # headless Chapter 1 playthrough: `npm run story -- burn` or `-- cleanse`
 ```
 
 Vercel picks up `vercel.json` (Vite, output `dist/`).
 
-## What's in v0.1
+## How it plays
 
-- **Auto-combat.** Your hero travels the path, fights waves on its own and pushes stage by stage. If it dies, it falls back a stage and farms, then pushes again on its own once your Power is 6% higher.
-- **Three zones.** Greenhollow Vale, Emberfall Wastes and Frostmere Reach each have their own sky, lighting, props, ambient particles and enemies. Every 10th stage is a boss.
-- **Abilities.** Cleave (Lv 1), Second Wind (Lv 3) and Whirlwind (Lv 8) fire automatically.
-- **Loot.** There are 9 gear slots and 5 rarities, plus item level, stat rolls and generated names. Each slot has 4 silhouette styles, and 6 material tiers (Leather → Iron → Steel → Gilded → Runic → Celestial) unlock as item level rises.
-- **Visible gear.** Everything you equip shows on the chibi hero. Epic and legendary sets add an aura.
-- **Hero screen.** A turntable dressing room with stats, bag, comparisons, try-on preview, Equip Best, Salvage Junk and gold upgrades (+1 to +10).
-- **Wardrobe.** Every appearance you've ever looted is collected, and you can transmog any slot.
-- **AFK rewards.** Up to 8 hours of offline progress, with a "Welcome back" summary.
-- **Currencies.** Gold is spent on upgrades. Gems are earned slowly from first clears, boss kills and time away; there's no gem shop yet.
+- **Patrol (always on).** A side-scrolling auto-battle that pushes stage by stage, even while you're exploring or away. Time away is capped at 8 hours. Patrol can't go past the edge of the current chapter until you finish its story.
+- **Explore.** A zoomed-out top-down map of Greenhollow Vale. Tap to walk (A* pathfinding), and talk to Bram, Elder Maren and Fen. Enemy groups wander in plain sight with their level shown, and nothing attacks you unless you walk into it.
+- **Battles.** Walking into a group opens the same side-scrolling battle view. Fights run themselves; you tap Cleave, Whirlwind and Second Wind (or turn on Auto), or Flee. Map battles are tougher "elite" fights than patrol waves and pay out more.
+- **Gear.** 9 slots, 5 rarities, 4 shapes per slot and 6 material tiers, from leather to celestial. Every slot is drawn as its own layer on the pixel character, so new loot shows up right away. The Hero screen has stats, bag, comparisons, upgrades and the wardrobe (transmog).
+
+## Chapter 1: The Grey in the Green
+
+You wake with a Realmwalker's mark. Slimes are turning violent because something grey is poisoning the vale's spring. The choices:
+
+1. **The runt slime.** Spare it and Pip the slime joins you as a pet, or harvest its core for gold.
+2. **The Thornwood.** Burn it on Elder Maren's word (quick, pays well, and Fen leaves), or gather Moonpetals for Fen to cleanse it (longer, unlocks Herbalism, Fen becomes an ally).
+3. **Elder Thornfang.** Calm him with Fen's charm, or fight him for the legendary Thornfang Mantle.
+
+Relighting the Waystone ends the chapter, introduces the rival, Kael Veyne, and opens Emberfall to your patrol.
 
 ## Code layout
 
 ```
-src/sim/      game rules — no Three.js, no DOM (runs headless in Node)
-  game.ts     combat loop, waves, loot, XP, actions, AFK rewards
-  items.ts    item generation, names, upgrades, salvage
-  hero.ts     stat calculation, power, best-in-slot
-  data.ts     zones, enemies, abilities, scaling curves
-src/render/   Three.js
-  gear.ts     procedural armor & weapon builders (per slot / style / tier)
-  heroModel.ts chibi rig, animation, aura
-  enemyModel.ts procedural monsters
-  world.ts    sky shader, scrolling ground, instanced props, particles
-  icons.ts    renders item icons from the real 3D gear
-  scene.ts    camera, bloom, event → effect wiring
-src/ui/       DOM HUD, dressing room, welcome-back modal
+src/sim/        game rules (no DOM): runs headless in Node
+  battle.ts     one side-scrolling fight (used by patrol and map encounters)
+  game.ts       patrol loop, encounters, rewards, story state, gear, AFK
+  world.ts      Chapter 1 map data, collision, A* pathfinding
+  story.ts      quests, dialogue, choices
+src/pixel/      pixel-art renderer
+  humanoid.ts   paper-doll hero + NPCs (all gear layers, 3 directions, poses)
+  monsters.ts   side-view monster sprites
+  props.ts      trees, props, buildings, story objects
+  backdrop.ts   parallax battle backgrounds per zone
+  battleView.ts side-scrolling battle
+  worldView.ts  top-down exploration map
+src/ui/         HUD, dialogue, results, hero screen, welcome-back
 ```
-
-The sim/render split is deliberate. Offline progress and balance testing run without drawing anything, and the same rules can later move to a server once gems can be bought.
 
 ## Debug (browser console)
 
 ```js
-realm.debug.gear(65, 4)  // equip a full legendary set at item level 65
-realm.debug.stage(21)    // jump to Frostmere Reach
-realm.debug.level(20)
-realm.game.state.speed = 2
+realm.debug.gear(40, 3)        // equip a full epic set at item level 40
+realm.debug.level(10)
+realm.debug.quest('thornfang') // jump the story
+realm.debug.fight('meadow_c')  // start a map encounter
 ```
 
 Add `?reset` to the URL to wipe the save.
 
 ## Next up
 
-- Companions and pets that fight alongside you
-- Profession minigames (mining, smithing, fishing, alchemy, enchanting, cooking) with stamina timers
-- Hourly rifts, daily dungeons and the weekly raid boss with lockouts
-- Gem shop: stamina refills, extra dungeon keys, cosmetic sets
-- More classes (Mage, Ranger) and talent trees
-- Accounts and server-side saves, which are required before real-money gems
+- Companions: Bram, Wren and Ilka fighting beside you
+- Profession minigames (Herbalism first, unlocked by Fen)
+- Chapter 2: Emberfall
+- Hourly rifts, daily dungeons and the weekly raid boss
+- Gem shop: stamina refills, extra keys, cosmetic sets

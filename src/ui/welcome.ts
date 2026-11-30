@@ -1,5 +1,5 @@
 import type { OfflineReport } from '../sim/types.ts';
-import { icons } from '../render/icons.ts';
+import { iconURL } from '../pixel/icons.ts';
 import { SVG } from './svg.ts';
 import { esc, fmt } from './itemText.ts';
 
@@ -23,7 +23,7 @@ export function showWelcome(r: OfflineReport, onClose: () => void) {
           <div class="reward"><div class="n" style="color:#c08cff">${fmt(r.xp)}</div><div class="k">XP${r.levels ? ` · +${r.levels} lvl` : ''}</div></div>
           ${r.gems ? `<div class="reward"><div class="n" style="color:#d79cff">${r.gems}</div><div class="k">Gems</div></div>` : ''}
         </div>
-        ${items.length ? `<div class="muted" style="margin-bottom:6px">${r.items.length} items found${r.salvaged ? ` · ${r.salvaged} auto-salvaged (bag full)` : ''}</div><div class="items">${items.map((i) => `<div class="slot r${i.rarity}" title="${esc(i.name)}"><img src="${icons.get(i.visual)}"/></div>`).join('')}</div>` : ''}
+        ${items.length ? `<div class="muted" style="margin-bottom:6px">${r.items.length} items found${r.salvaged ? ` · ${r.salvaged} auto-salvaged (bag full)` : ''}</div><div class="items">${items.map((i) => `<div class="slot r${i.rarity}" title="${esc(i.name)}"><img src="${iconURL(i.visual)}"/></div>`).join('')}</div>` : ''}
         <button class="btn primary" style="padding:10px 28px;display:inline-flex;gap:8px;align-items:center">${SVG.gold.replace('<svg', '<svg width="18" height="18"')} Collect</button>
       </div>
     </div>`;

@@ -78,7 +78,7 @@ export interface HeroStats {
 }
 
 export interface SaveState {
-  version: 1;
+  version: 2;
   heroName: string;
   level: number;
   xp: number;
@@ -100,6 +100,14 @@ export interface SaveState {
   killRate: number;
   totalKills: number;
   nextItemId: number;
+  // ---- story & world (v2)
+  chapter: number;
+  quest: string;
+  flags: Record<string, boolean>;
+  pos: { x: number; y: number };
+  /** pack id -> time it was last beaten (ms) */
+  packs: Record<string, number>;
+  autoAbilities: boolean;
 }
 
 export interface EnemyState {
@@ -158,4 +166,9 @@ export type GameEvent =
   | { t: 'heroDeath' }
   | { t: 'heroRevive' }
   | { t: 'autoRetry' }
-  | { t: 'equipChange' };
+  | { t: 'equipChange' }
+  | { t: 'encounterEnd'; win: boolean; pack: string; xp: number; gold: number; items: Item[]; firstClear: boolean }
+  | { t: 'quest'; id: string }
+  | { t: 'toast'; text: string }
+  | { t: 'chapter'; n: number }
+  | { t: 'patrolCapped' };

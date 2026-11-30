@@ -1,11 +1,9 @@
 import {
   ABILITIES,
   BAG_SIZE,
-  ENEMIES,
   LEVEL_CAP,
+  STAGES_PER_ZONE,
   ZONES,
-  enemyDmg,
-  enemyHp,
   ilvlForStage,
   isBossStage,
   killGold,
@@ -13,60 +11,47 @@ import {
   xpToLevel,
   zoneIndexForStage,
 } from './data.ts';
-import { armorReduction, bestInSlot, computeStats, powerDelta } from './hero.ts';
+import { Battle, type BattleHost, type BattleKind, type WaveEnemy } from './battle.ts';
+import { bestInSlot, computeStats, powerDelta } from './hero.ts';
 import { MAX_UPGRADE, generateItem, parseVisualKey, rollRarity, salvageValue, upgradeCost, visualKey } from './items.ts';
 import { Rng } from './rng.ts';
-import type {
-  AbilityId,
-  EnemyState,
-  GameEvent,
-  HeroStats,
-  Item,
-  OfflineReport,
-  Rarity,
-  SaveState,
-  Slot,
-  Visual,
-} from './types.ts';
+import { PACKS, type PackDef } from './world.ts';
+import type { AbilityId, EnemyState, GameEvent, HeroStats, Item, OfflineReport, Rarity, SaveState, Slot, Visual } from './types.ts';
 import { SLOTS } from './types.ts';
 
 const STEP = 0.05;
 const MAX_OFFLINE = 8 * 3600;
 
-export type Phase = 'travel' | 'fight' | 'dead';
+export type Src = BattleKind | 'game';
+export type TEvent = GameEvent & { src: Src };
 
-export class Game {
+export class Game implements BattleHost {
   state: SaveState;
   rng: Rng;
   stats!: HeroStats;
-
-  phase: Phase = 'travel';
-  phaseTimer = 1.2;
-  wave = 0;
-  waves = 3;
-  enemies: EnemyState[] = [];
-  heroHp = 0;
-  cooldowns: Record<AbilityId, number> = { cleave: 2, secondWind: 0, whirlwind: 5 };
+  patrol!: Battle;
+  encounter: Battle | null = null;
+  encounterPack: PackDef | null = null;
+  /** set by story choices ("Draw your weapon") — main.ts starts the transition */
+  pendingEncounter: string | null = null;
   simTime = 0;
 
-  private atkTimer = 0.6;
-  private whirlHits = 0;
-  private whirlTimer = 0;
-  private nextEnemyId = 1;
+  private enemyId = 1;
   private killTimes: number[] = [];
   private acc = 0;
-  private events: GameEvent[] = [];
+  private events: TEvent[] = [];
+  private cappedWarned = false;
 
   constructor(save?: SaveState, seed?: number) {
     this.rng = new Rng(seed);
     this.state = save ?? Game.newSave(this.rng);
     this.refresh();
-    this.heroHp = this.stats.maxHp;
+    this.newPatrolBattle(1.2);
   }
 
   static newSave(rng: Rng): SaveState {
     const s: SaveState = {
-      version: 1,
+      version: 2,
       heroName: 'Realmwalker',
       level: 1,
       xp: 0,
@@ -85,21 +70,81 @@ export class Game {
       killRate: 8,
       totalKills: 0,
       nextItemId: 1,
+      chapter: 1,
+      quest: 'wake',
+      flags: {},
+      pos: { x: 13.5, y: 24 },
+      packs: {},
+      autoAbilities: false,
     };
     const sword = generateItem(rng, s.nextItemId++, 3, 0, 'mainhand');
     sword.name = 'Worn Training Sword';
-    sword.visual.style = 0;
-    sword.visual.tier = 0;
+    Object.assign(sword.visual, { style: 0, tier: 0 });
     sword.isNew = false;
     const tunic = generateItem(rng, s.nextItemId++, 3, 0, 'chest');
     tunic.name = 'Tattered Tunic';
-    tunic.visual.style = 0;
-    tunic.visual.tier = 0;
+    Object.assign(tunic.visual, { style: 0, tier: 0, hue: 2 });
     tunic.isNew = false;
     s.equipment.mainhand = sword;
     s.equipment.chest = tunic;
     s.wardrobe.push(visualKey(sword.visual), visualKey(tunic.visual));
     return s;
+  }
+
+  /** Bring older saves up to date. */
+  static migrate(s: SaveState): SaveState {
+    const v = s as unknown as Record<string, unknown>;
+    if (v.version === 1) {
+      Object.assign(s, { version: 2, chapter: 1, quest: 'wake', flags: {}, pos: { x: 13.5, y: 24 }, packs: {}, autoAbilities: false });
+      s.stage = Math.min(s.stage, 10);
+      s.bestStage = Math.min(s.bestStage, 9);
+    }
+    s.transmog ??= {};
+    s.wardrobe ??= [];
+    s.flags ??= {};
+    s.packs ??= {};
+    return s;
+  }
+
+  // ---------------------------------------------------------------- BattleHost
+  nextEnemyId() {
+    return this.enemyId++;
+  }
+  emit(e: GameEvent, src: Src = 'game') {
+    this.events.push({ ...e, src } as TEvent);
+  }
+  abilityUnlocked(id: AbilityId) {
+    return this.state.level >= ABILITIES.find((a) => a.id === id)!.unlock;
+  }
+
+  onKill(e: EnemyState, b: Battle) {
+    const st = this.state;
+    st.totalKills++;
+    const enc = b.kind === 'encounter';
+    if (!enc) this.killTimes.push(this.simTime);
+    const mult = (e.boss ? 8 : 1) * (enc ? 1.6 : 1);
+    const gold = Math.round(killGold(b.level) * mult * this.rng.range(0.85, 1.2));
+    st.gold += gold;
+    b.summary.gold += gold;
+    this.emit({ t: 'gold', amount: gold, from: e.id }, b.kind);
+    const xp = Math.round(killXp(b.level) * mult);
+    b.summary.xp += xp;
+    this.gainXp(xp, b.kind);
+
+    const drops: Rarity[] = [];
+    if (e.boss) {
+      drops.push(Math.max(2, rollRarity(this.rng, 1.5)) as Rarity);
+      if (this.rng.chance(0.5)) drops.push(rollRarity(this.rng, 0.8));
+    } else if (st.totalKills <= 4 || this.rng.chance(enc ? 0.3 : 0.13)) {
+      drops.push(st.totalKills <= 4 ? (Math.min(1, rollRarity(this.rng)) as Rarity) : rollRarity(this.rng, enc ? 0.3 : 0));
+    }
+    for (const r of drops) {
+      const ilvl = Math.max(1, ilvlForStage(b.level) + this.rng.int(-2, 1) + (e.boss ? 3 : 0));
+      const empty = (['head', 'shoulders', 'hands', 'legs', 'feet', 'back', 'offhand'] as Slot[]).filter((sl) => !st.equipment[sl]);
+      const slot = empty.length && this.rng.chance(0.7) ? this.rng.pick(empty) : undefined;
+      const item = generateItem(this.rng, st.nextItemId++, ilvl, r, slot);
+      if (this.addItem(item, e.id, b.kind)) b.summary.items.push(item);
+    }
   }
 
   // ---------------------------------------------------------------- helpers
@@ -109,31 +154,55 @@ export class Game {
   get zone() {
     return ZONES[this.zoneIndex];
   }
+  get patrolCap() {
+    return this.state.chapter * STAGES_PER_ZONE;
+  }
 
   refresh() {
     const prevMax = this.stats?.maxHp ?? 0;
     this.stats = computeStats(this.state.level, this.state.equipment);
-    if (prevMax > 0 && this.heroHp > 0) {
-      this.heroHp = Math.min(this.stats.maxHp, Math.max(1, (this.heroHp / prevMax) * this.stats.maxHp));
-    }
+    this.patrol?.rescale(prevMax);
+    this.encounter?.rescale(prevMax);
   }
 
-  private emit(e: GameEvent) {
-    this.events.push(e);
-  }
-
-  drain(): GameEvent[] {
+  drain(): TEvent[] {
     const e = this.events;
     this.events = [];
     return e;
   }
 
-  abilityUnlocked(id: AbilityId) {
-    return this.state.level >= ABILITIES.find((a) => a.id === id)!.unlock;
+  private addItem(item: Item, from: number, src: Src): boolean {
+    const st = this.state;
+    const key = visualKey(item.visual);
+    if (!st.wardrobe.includes(key)) st.wardrobe.push(key);
+    if (st.inventory.length >= BAG_SIZE) {
+      const g = salvageValue(item);
+      st.gold += g;
+      this.emit({ t: 'autoSalvage', item, gold: g }, src);
+      return false;
+    }
+    st.inventory.push(item);
+    this.emit({ t: 'loot', item, from }, src);
+    return true;
+  }
+
+  private gainXp(amount: number, src: Src = 'game') {
+    const st = this.state;
+    if (st.level >= LEVEL_CAP) return;
+    st.xp += amount;
+    while (st.level < LEVEL_CAP && st.xp >= xpToLevel(st.level)) {
+      st.xp -= xpToLevel(st.level);
+      st.level++;
+      this.refresh();
+      this.patrol.heroHp = this.stats.maxHp;
+      if (this.encounter) this.encounter.heroHp = this.stats.maxHp;
+      this.emit({ t: 'levelUp', level: st.level }, src);
+    }
   }
 
   // ---------------------------------------------------------------- loop
-  update(realDt: number) {
+  update(realDt: number, paused = false) {
+    if (paused) return;
     this.acc += Math.min(realDt, 0.25) * this.state.speed;
     while (this.acc >= STEP) {
       this.acc -= STEP;
@@ -143,275 +212,96 @@ export class Game {
 
   step(h: number) {
     this.simTime += h;
-    for (const k of Object.keys(this.cooldowns) as AbilityId[]) this.cooldowns[k] = Math.max(0, this.cooldowns[k] - h);
-
-    if (this.phase === 'dead') {
-      this.phaseTimer -= h;
-      if (this.phaseTimer <= 0) this.revive();
-      return;
+    // patrol never stops — it is the idle game running in the background
+    const p = this.patrol;
+    if (!this.state.autoPush && this.state.failedPower > 0 && p.phase === 'travel' && this.stats.power >= this.state.failedPower * 1.06) {
+      this.state.autoPush = true;
+      this.state.failedPower = 0;
+      this.emit({ t: 'autoRetry' }, 'patrol');
     }
+    p.autoCast();
+    p.step(h);
+    if (p.phase === 'done') this.patrolDone();
 
-    if (this.phase === 'travel') {
-      this.heroHp = Math.min(this.stats.maxHp, this.heroHp + this.stats.maxHp * 0.14 * h);
-      this.phaseTimer -= h;
-      if (!this.state.autoPush && this.state.failedPower > 0 && this.stats.power >= this.state.failedPower * 1.06) {
-        this.state.autoPush = true;
-        this.state.failedPower = 0;
-        this.emit({ t: 'autoRetry' });
-      }
-      if (this.phaseTimer <= 0) this.startWave();
-      return;
+    const enc = this.encounter;
+    if (enc) {
+      if (this.state.autoAbilities) enc.autoCast();
+      enc.step(h);
+      if (enc.phase === 'done' && this.encounterPack) this.finishEncounter();
     }
-
-    this.fightStep(h);
   }
 
-  private startWave() {
-    const stage = this.state.stage;
-    const boss = isBossStage(stage) && this.wave === this.waves - 1;
-    this.phase = 'fight';
-    this.enemies = [];
-    const zone = this.zone;
-    const hpBase = enemyHp(stage);
-    const dmgBase = enemyDmg(stage);
-
-    const make = (kindId: string, slot: number, isBoss: boolean): EnemyState => {
-      const k = ENEMIES[kindId];
-      const hp = Math.round(hpBase * k.hp * (isBoss ? 9 : 1));
-      return {
-        id: this.nextEnemyId++,
-        kind: kindId,
-        name: isBoss ? zone.bossName : k.name,
-        boss: isBoss,
-        level: stage,
-        hp,
-        maxHp: hp,
-        dmg: dmgBase * k.dmg * (isBoss ? 2.1 : 1),
-        interval: k.interval * (isBoss ? 1.15 : 1),
-        timer: 0.4 + this.rng.next() * 0.5,
-        slot,
-        alive: true,
-        approach: 0.9 + slot * 0.25,
-      };
-    };
-
-    if (boss) {
-      this.enemies.push(make(zone.boss, 0, true));
-      const adds = stage > 10 ? 2 : 1;
-      for (let i = 0; i < adds; i++) this.enemies.push(make(this.rng.pick(zone.enemies), i + 1, false));
-    } else {
-      const max = stage <= 2 ? 2 : 3;
-      const n = this.rng.int(Math.min(2, max), max);
-      for (let i = 0; i < n; i++) this.enemies.push(make(this.rng.pick(zone.enemies), i, false));
-    }
-    this.atkTimer = Math.min(this.atkTimer, 1.0);
-    this.emit({ t: 'waveStart', wave: this.wave, waves: this.waves, boss });
-    for (const e of this.enemies) this.emit({ t: 'spawn', enemy: e });
-  }
-
-  private arrived() {
-    return this.enemies.filter((e) => e.alive && e.approach <= 0.15);
-  }
-
-  private rollHit(mult = 1) {
-    const s = this.stats;
-    const base = this.rng.range(s.hitMin, s.hitMax) * mult;
-    const crit = this.rng.chance(s.critChance);
-    return { amount: Math.max(1, Math.round(base * (crit ? 2 : 1))), crit };
-  }
-
-  private hitEnemy(e: EnemyState, mult: number, ability?: AbilityId) {
-    const { amount, crit } = this.rollHit(mult);
-    e.hp -= amount;
-    this.emit({ t: 'damage', target: e.id, amount, crit });
-    if (e.hp <= 0 && e.alive) this.killEnemy(e);
-    return ability;
-  }
-
-  private fightStep(h: number) {
-    const s = this.stats;
-    for (const e of this.enemies) if (e.alive && e.approach > 0) e.approach -= h;
-    const ready = this.arrived();
-
-    // --- hero
-    if (ready.length) {
-      // Second Wind
-      if (this.abilityUnlocked('secondWind') && this.cooldowns.secondWind <= 0 && this.heroHp < s.maxHp * 0.4) {
-        const heal = Math.round(s.maxHp * 0.35);
-        this.heroHp = Math.min(s.maxHp, this.heroHp + heal);
-        this.cooldowns.secondWind = 24;
-        this.emit({ t: 'ability', id: 'secondWind' });
-        this.emit({ t: 'damage', target: 'hero', amount: heal, crit: false, heal: true });
-      }
-
-      // Whirlwind (channel: 3 hits)
-      if (this.whirlHits > 0) {
-        this.whirlTimer -= h;
-        if (this.whirlTimer <= 0) {
-          this.whirlHits--;
-          this.whirlTimer = 0.28;
-          for (const e of this.arrived()) this.hitEnemy(e, 0.9);
-        }
-      } else if (
-        this.abilityUnlocked('whirlwind') &&
-        this.cooldowns.whirlwind <= 0 &&
-        (ready.length >= 2 || ready.some((e) => e.boss))
-      ) {
-        this.cooldowns.whirlwind = 14;
-        this.whirlHits = 3;
-        this.whirlTimer = 0.15;
-        this.emit({ t: 'ability', id: 'whirlwind' });
+  // ---------------------------------------------------------------- patrol (always-on side-scroller)
+  private patrolWaves(stage: number): WaveEnemy[][] {
+    const zone = ZONES[zoneIndexForStage(stage)];
+    const waves: WaveEnemy[][] = [];
+    for (let w = 0; w < 3; w++) {
+      if (isBossStage(stage) && w === 2) {
+        const adds = stage > 10 ? 2 : 1;
+        waves.push([{ kind: zone.boss, boss: true, name: zone.bossName }, ...Array.from({ length: adds }, () => ({ kind: this.rng.pick(zone.enemies) }))]);
       } else {
-        this.atkTimer -= h;
-        if (this.atkTimer <= 0) {
-          if (this.abilityUnlocked('cleave') && this.cooldowns.cleave <= 0) {
-            this.cooldowns.cleave = 6;
-            this.emit({ t: 'ability', id: 'cleave' });
-            this.emit({ t: 'heroAttack', target: ready[0].id, ability: 'cleave' });
-            for (const e of ready) this.hitEnemy(e, 1.4);
-          } else {
-            const target = ready[0];
-            this.emit({ t: 'heroAttack', target: target.id });
-            this.hitEnemy(target, 1);
-          }
-          this.atkTimer = s.interval;
-        }
+        const max = stage <= 2 ? 2 : 3;
+        const n = this.rng.int(Math.min(2, max), max);
+        waves.push(Array.from({ length: n }, () => ({ kind: this.rng.pick(zone.enemies) })));
       }
     }
+    return waves;
+  }
 
-    // --- enemies
-    const dr = armorReduction(s.armor, this.state.stage);
-    for (const e of this.enemies) {
-      if (!e.alive || e.approach > 0) continue;
-      e.timer -= h;
-      if (e.timer <= 0) {
-        e.timer = e.interval;
-        const dmg = Math.max(1, Math.round(e.dmg * this.rng.range(0.85, 1.15) * (1 - dr)));
-        this.heroHp -= dmg;
-        this.emit({ t: 'enemyAttack', enemy: e.id });
-        this.emit({ t: 'damage', target: 'hero', amount: dmg, crit: false });
-        if (this.heroHp <= 0) {
-          this.heroDeath();
-          return;
+  private newPatrolBattle(delay = 2) {
+    const prev = this.patrol;
+    this.patrol = new Battle(this, 'patrol', this.state.stage, this.patrolWaves(this.state.stage), this.zone.bossName);
+    this.patrol.phaseTimer = delay;
+    if (prev) this.patrol.cooldowns = prev.cooldowns;
+  }
+
+  private patrolDone() {
+    const st = this.state;
+    const p = this.patrol;
+    if (p.won) {
+      const firstClear = st.stage > st.bestStage;
+      let gems = 0;
+      if (firstClear) {
+        st.bestStage = st.stage;
+        gems = isBossStage(st.stage) ? 15 : 2;
+        st.gems += gems;
+      }
+      this.emit({ t: 'stageClear', stage: st.stage, firstClear, gems }, 'patrol');
+      this.updateKillRate();
+      if (st.autoPush) {
+        if (st.stage < this.patrolCap) this.setStage(st.stage + 1);
+        else if (!this.cappedWarned) {
+          this.cappedWarned = true;
+          this.emit({ t: 'patrolCapped' }, 'patrol');
         }
       }
+      const hp = p.heroHp;
+      this.newPatrolBattle(2);
+      this.patrol.heroHp = hp;
+      this.emit({ t: 'travel' }, 'patrol');
+    } else {
+      st.failedPower = this.stats.power;
+      st.autoPush = false;
+      if (st.stage > 1) this.setStage(Math.min(st.stage - 1, st.bestStage || 1));
+      this.newPatrolBattle(1.5);
+      this.emit({ t: 'heroRevive' }, 'patrol');
+      this.emit({ t: 'travel' }, 'patrol');
     }
-
-    if (this.enemies.every((e) => !e.alive)) this.waveCleared();
-  }
-
-  private killEnemy(e: EnemyState) {
-    e.alive = false;
-    e.hp = 0;
-    const st = this.state;
-    st.totalKills++;
-    this.killTimes.push(this.simTime);
-    this.emit({ t: 'enemyDeath', enemy: e.id, boss: e.boss });
-
-    const mult = e.boss ? 8 : 1;
-    const gold = Math.round(killGold(st.stage) * mult * this.rng.range(0.85, 1.2));
-    st.gold += gold;
-    this.emit({ t: 'gold', amount: gold, from: e.id });
-    this.gainXp(killXp(st.stage) * mult);
-
-    // loot
-    const drops: { rarity: Rarity }[] = [];
-    if (e.boss) {
-      drops.push({ rarity: Math.max(2, rollRarity(this.rng, 1.5)) as Rarity });
-      if (this.rng.chance(0.5)) drops.push({ rarity: rollRarity(this.rng, 0.8) });
-    } else if (st.totalKills <= 4 || this.rng.chance(0.13)) {
-      drops.push({ rarity: st.totalKills <= 4 ? (Math.min(1, rollRarity(this.rng)) as Rarity) : rollRarity(this.rng) });
-    }
-    for (const d of drops) {
-      const ilvl = Math.max(1, ilvlForStage(st.stage) + this.rng.int(-2, 1) + (e.boss ? 3 : 0));
-      // early on, steer drops toward empty slots so the hero fills out fast
-      const empty = (['head', 'shoulders', 'hands', 'legs', 'feet', 'back', 'offhand'] as Slot[]).filter((sl) => !st.equipment[sl]);
-      const slot = empty.length && this.rng.chance(0.7) ? this.rng.pick(empty) : undefined;
-      const item = generateItem(this.rng, st.nextItemId++, ilvl, d.rarity, slot);
-      this.addItem(item, e.id);
-    }
-  }
-
-  private addItem(item: Item, from: number) {
-    const st = this.state;
-    const key = visualKey(item.visual);
-    if (!st.wardrobe.includes(key)) st.wardrobe.push(key);
-    if (st.inventory.length >= BAG_SIZE) {
-      const g = salvageValue(item);
-      st.gold += g;
-      this.emit({ t: 'autoSalvage', item, gold: g });
-      return;
-    }
-    st.inventory.push(item);
-    this.emit({ t: 'loot', item, from });
-  }
-
-  private gainXp(amount: number) {
-    const st = this.state;
-    if (st.level >= LEVEL_CAP) return;
-    st.xp += amount;
-    this.emit({ t: 'xp', amount });
-    while (st.level < LEVEL_CAP && st.xp >= xpToLevel(st.level)) {
-      st.xp -= xpToLevel(st.level);
-      st.level++;
-      this.refresh();
-      this.heroHp = this.stats.maxHp;
-      this.emit({ t: 'levelUp', level: st.level });
-    }
-  }
-
-  private waveCleared() {
-    if (this.wave < this.waves - 1) {
-      this.wave++;
-      this.phase = 'travel';
-      this.phaseTimer = 1.1;
-      this.emit({ t: 'travel' });
-      return;
-    }
-    const st = this.state;
-    const firstClear = st.stage > st.bestStage;
-    let gems = 0;
-    if (firstClear) {
-      st.bestStage = st.stage;
-      gems = isBossStage(st.stage) ? 15 : 2;
-      st.gems += gems;
-    }
-    this.emit({ t: 'stageClear', stage: st.stage, firstClear, gems });
-    this.updateKillRate();
-    if (st.autoPush) this.setStage(st.stage + 1);
-    this.wave = 0;
-    this.waves = 3;
-    this.phase = 'travel';
-    this.phaseTimer = 2.0;
-    this.emit({ t: 'travel' });
   }
 
   private setStage(stage: number) {
     const prevZone = this.zoneIndex;
-    this.state.stage = Math.max(1, stage);
-    if (this.zoneIndex !== prevZone) this.emit({ t: 'zoneChange', zone: this.zoneIndex });
+    this.state.stage = Math.max(1, Math.min(stage, this.patrolCap));
+    if (this.zoneIndex !== prevZone) this.emit({ t: 'zoneChange', zone: this.zoneIndex }, 'patrol');
   }
 
-  private heroDeath() {
-    this.heroHp = 0;
-    this.phase = 'dead';
-    this.phaseTimer = 2.6;
-    this.whirlHits = 0;
-    this.emit({ t: 'heroDeath' });
-  }
-
-  private revive() {
-    const st = this.state;
-    st.failedPower = this.stats.power;
-    st.autoPush = false;
-    if (st.stage > 1) this.setStage(Math.min(st.stage - 1, st.bestStage || 1));
-    this.enemies = [];
-    this.wave = 0;
-    this.heroHp = this.stats.maxHp;
-    this.phase = 'travel';
-    this.phaseTimer = 1.5;
-    this.emit({ t: 'heroRevive' });
-    this.emit({ t: 'travel' });
+  push() {
+    this.state.autoPush = true;
+    this.state.failedPower = 0;
+    if (this.state.stage <= this.state.bestStage && this.state.stage < this.patrolCap && this.patrol.phase === 'travel') {
+      this.setStage(Math.min(this.patrolCap, this.state.bestStage + 1));
+      this.newPatrolBattle(1);
+    }
   }
 
   private updateKillRate() {
@@ -424,7 +314,118 @@ export class Game {
     }
   }
 
-  // ---------------------------------------------------------------- actions
+  // ---------------------------------------------------------------- encounters (from the map)
+  packAvailable(id: string) {
+    const p = PACKS.find((x) => x.id === id);
+    if (!p) return false;
+    if (id === 'thornfang') return !this.flag('thornfangDone');
+    const t = this.state.packs[id];
+    return t === undefined || Date.now() - t > p.respawn * 1000;
+  }
+
+  /** Seconds until a beaten pack respawns. */
+  packRespawnIn(id: string) {
+    const p = PACKS.find((x) => x.id === id)!;
+    const t = this.state.packs[id];
+    if (t === undefined) return 0;
+    return Math.max(0, p.respawn - (Date.now() - t) / 1000);
+  }
+
+  requestEncounter(id: string) {
+    this.pendingEncounter = id;
+  }
+
+  startEncounter(id: string): Battle | null {
+    const pack = PACKS.find((p) => p.id === id);
+    if (!pack || this.encounter) return null;
+    this.pendingEncounter = null;
+    this.encounterPack = pack;
+    this.encounter = new Battle(this, 'encounter', pack.level, pack.waves, pack.bossName);
+    this.encounter.cooldowns = { cleave: 0, secondWind: 0, whirlwind: 0 };
+    return this.encounter;
+  }
+
+  private finishEncounter() {
+    const b = this.encounter!;
+    const pack = this.encounterPack!;
+    const firstClear = b.won && !this.flag(`beat_${pack.id}`);
+    if (b.won) {
+      this.state.packs[pack.id] = Date.now();
+      if (firstClear) {
+        this.setFlag(`beat_${pack.id}`);
+        this.state.gems += 3;
+        const item = generateItem(this.rng, this.state.nextItemId++, ilvlForStage(pack.level) + 2, Math.max(1, rollRarity(this.rng, 1)) as Rarity);
+        if (this.addItem(item, -1, 'encounter')) b.summary.items.push(item);
+      }
+      if (pack.id === 'thornfang') {
+        const mantle = generateItem(this.rng, this.state.nextItemId++, 32, 4, 'back');
+        mantle.name = 'Thornfang Mantle';
+        mantle.visual.style = 2;
+        mantle.visual.hue = 4;
+        if (this.addItem(mantle, -1, 'encounter')) b.summary.items.push(mantle);
+        this.setFlag('thornfangDone');
+        this.setQuest('waystone');
+      }
+      this.storyProgress();
+    }
+    this.emit({ t: 'encounterEnd', win: b.won, pack: pack.id, xp: b.summary.xp, gold: b.summary.gold, items: b.summary.items, firstClear }, 'game');
+    this.encounter = null;
+    this.encounterPack = null;
+  }
+
+  /** Abandon a fight (no rewards beyond what was already earned). */
+  fleeEncounter() {
+    if (!this.encounter) return;
+    this.encounter.phase = 'done';
+    this.encounter.won = false;
+    this.finishEncounter();
+  }
+
+  castAbility(id: AbilityId) {
+    return this.encounter?.cast(id) ?? false;
+  }
+
+  // ---------------------------------------------------------------- story state
+  flag(k: string) {
+    return !!this.state.flags[k];
+  }
+  setFlag(k: string) {
+    this.state.flags[k] = true;
+  }
+  setQuest(id: string) {
+    this.state.quest = id;
+    this.emit({ t: 'quest', id });
+  }
+  giveGold(n: number) {
+    this.state.gold += n;
+  }
+  toast(text: string) {
+    this.emit({ t: 'toast', text });
+  }
+  rewardChest(name: string) {
+    const item = generateItem(this.rng, this.state.nextItemId++, 30, 3);
+    this.addItem(item, -1, 'game');
+    this.state.gold += 200;
+    this.toast(`${name}: found ${item.name} and 200 gold`);
+  }
+  completeChapter() {
+    this.state.chapter = Math.max(this.state.chapter, 2);
+    this.cappedWarned = false;
+    this.state.gems += 25;
+    this.setQuest('done');
+    this.emit({ t: 'chapter', n: 1 });
+    if (this.state.autoPush) this.push();
+  }
+  /** Quest checks that depend on combat results. */
+  storyProgress() {
+    const q = this.state.quest;
+    if (q === 'meadow' && this.flag('beat_meadow_a') && this.flag('beat_meadow_b')) {
+      this.setFlag('runtAppears');
+      this.setQuest('runt');
+    }
+  }
+
+  // ---------------------------------------------------------------- items & gear
   findItem(id: string): { item: Item; where: 'bag' | 'equipped' } | undefined {
     const bag = this.state.inventory.find((i) => i.id === id);
     if (bag) return { item: bag, where: 'bag' };
@@ -474,7 +475,6 @@ export class Game {
     return g;
   }
 
-  /** Salvage every non-upgrade item of rare quality or lower. */
   salvageJunk(): { count: number; gold: number } {
     let count = 0;
     let gold = 0;
@@ -506,7 +506,6 @@ export class Game {
     this.emit({ t: 'equipChange' });
   }
 
-  /** What the hero looks like: equipped gear with transmog overrides applied. */
   appearance(previewItem?: Item): Partial<Record<Slot, Visual>> {
     const out: Partial<Record<Slot, Visual>> = {};
     for (const slot of SLOTS) {
@@ -524,16 +523,6 @@ export class Game {
     if (f) f.item.isNew = false;
   }
 
-  push() {
-    this.state.autoPush = true;
-    this.state.failedPower = 0;
-    if (this.state.stage <= this.state.bestStage && this.phase === 'travel') {
-      // jump straight to the frontier
-      this.setStage(this.state.bestStage + 1);
-      this.wave = 0;
-    }
-  }
-
   toggleSpeed() {
     this.state.speed = this.state.speed === 1 ? 2 : 1;
   }
@@ -544,13 +533,11 @@ export class Game {
     const seconds = Math.min(MAX_OFFLINE, Math.max(0, (now - st.lastSeen) / 1000));
     st.lastSeen = now;
     if (seconds < 90) return null;
-    const kills = Math.floor((st.killRate * seconds) / 60 * 0.8);
+    const kills = Math.floor(((st.killRate * seconds) / 60) * 0.8);
     const startLevel = st.level;
-    const xpBefore = st.xp;
     const xp = kills * killXp(st.stage);
     const gold = Math.round(kills * killGold(st.stage));
     st.gold += gold;
-    // gain xp quietly
     st.xp += xp;
     while (st.level < LEVEL_CAP && st.xp >= xpToLevel(st.level)) {
       st.xp -= xpToLevel(st.level);
@@ -559,7 +546,6 @@ export class Game {
     if (st.level >= LEVEL_CAP) st.xp = 0;
     const gems = Math.floor(seconds / 1800);
     st.gems += gems;
-
     const items: Item[] = [];
     let salvaged = 0;
     const n = Math.min(30, Math.floor(kills * 0.12));
@@ -576,8 +562,7 @@ export class Game {
       }
     }
     this.refresh();
-    this.heroHp = this.stats.maxHp;
-    void xpBefore;
+    this.patrol.heroHp = this.stats.maxHp;
     return { seconds, xp, gold, gems, items, salvaged, levels: st.level - startLevel };
   }
 

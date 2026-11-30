@@ -1,20 +1,17 @@
 {
   "name": "realmwalker",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
     "typecheck": "tsc --noEmit",
-    "balance": "node --experimental-strip-types --no-warnings scripts/balance.ts"
-  },
-  "dependencies": {
-    "three": "^0.187.0"
+    "balance": "node --experimental-strip-types --no-warnings scripts/balance.ts",
+    "story": "node --experimental-strip-types --no-warnings scripts/story.ts"
   },
   "devDependencies": {
-    "@types/three": "^0.187.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
   }
