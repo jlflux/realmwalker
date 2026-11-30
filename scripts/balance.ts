@@ -6,6 +6,7 @@ import { stageLabel } from '../src/sim/data.ts';
 
 const HOURS = Number((globalThis as { process?: { argv: string[] } }).process?.argv?.[2] ?? 2);
 const game = new Game(undefined, 12345);
+game.state.chapter = 99; // uncap patrol for balance runs
 const STEP = 0.05;
 let t = 0;
 let deaths = 0;
